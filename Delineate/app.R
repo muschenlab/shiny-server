@@ -57,14 +57,35 @@ gen_densplot <- function(plotdat, x, y, color = "ct", xlab, ylab = "Frequency") 
 unlog_axis <- function(x,...) {
   format(x, ..., scientific = FALSE, drop0trailing = TRUE)
 }
-query_db <- function(query, cnffile = cnf_file, dbname = db_name) {
-  db <- dbConnect(RMariaDB::MariaDB(), default.file = cnffile, group = dbname)
-  queryres <- dbSendQuery(db, query)
-  res <- dbFetch(queryres)
-  dbClearResult(queryres)
-  dbDisconnect(db)
-  return(res)
+# one shared DB connection per R process, reopened if it has been closed/timed out
+# (R is single-threaded, so sessions never use it concurrently)
+.dbenv <- new.env()
+get_db <- function(cnffile = cnf_file, dbname = db_name) {
+  if (is.null(.dbenv$con) || !DBI::dbIsValid(.dbenv$con)) {
+    .dbenv$con <- dbConnect(RMariaDB::MariaDB(), default.file = cnffile, group = dbname)
+  }
+  .dbenv$con
 }
+close_db <- function() {
+  if (!is.null(.dbenv$con)) try(dbDisconnect(.dbenv$con), silent = TRUE)
+  .dbenv$con <- NULL
+}
+# run a query; use ? placeholders in the SQL and pass values via params
+query_db <- function(query, params = NULL) {
+  run <- function() {
+    if (is.null(params)) dbGetQuery(get_db(), query)
+    else dbGetQuery(get_db(), query, params = unname(as.list(params)))
+  }
+  tryCatch(run(), error = function(e) {
+    # the server may have dropped an idle connection: reconnect once and retry
+    close_db()
+    run()
+  })
+}
+# "?, ?, ?" placeholder list for an IN (...) clause
+sql_in <- function(x) paste(rep("?", length(x)), collapse = ", ")
+# restricts a query to the samples in one comparison (uses the comparisons PK)
+comp_samples_sql <- "sample_id IN (SELECT sample_id FROM comparisons WHERE comp_id = ?)"
 
 ################################### Setup #####################################
 
@@ -103,12 +124,92 @@ dilong <- di %>%
 ####### TEMP - put in db
 pathinfo <- readRDS("data/wp_hs_curated_pathinfo.2025-08-26.rds")
 
-# reactive values
-reactvals <- reactiveValues(gene = NULL, 
-                            ct1 = NULL,
-                            ct2 = NULL,
-                            si = NULL,
-                            selcpd_metric = "CSS")
+# add cell type / disease-group / subtype factors to a per-sample table
+format_sample_levels <- function(dat, ct1, ct2) {
+  dat$st <- ifelse(dat$ct == ct1, dat$ds_subtype, ct2)
+  stlvls <- as.character(unique(dat$st))
+  stlvls <- c(stlvls[!grepl(ct2, stlvls)], ct2)
+  dat$dg <- ifelse(dat$ct == ct1, ct1, dat$ds_group)
+  dglvls <- unique(dat$dg)
+  dglvls <- c(dglvls[!grepl(ct1, dglvls)], ct1)
+  dat %>%
+    mutate(ct = factor(ct, levels = c(ct1, ct2)),
+           st = factor(st, levels = stlvls),
+           dg = factor(dg, levels = dglvls)) %>%
+    dplyr::filter(!is.na(ct) & !is.na(dg) & !dg == "Other")
+}
+
+# load all data for one lineage comparison. Memoised: the data is identical for
+# every user, so each comparison is read from the DB/disk once per R process.
+fetch_comparison_data <- memoise::memoise(function(comp_id) {
+  print(paste("fetch_comparison_data", comp_id))
+  comprow <- ctcompdf[ctcompdf$comp_id == comp_id, ]
+  ct1 <- comprow$ct1; ct2 <- comprow$ct2
+  # sample info
+  si <- query_db(paste0('SELECT sample_info.*, comparisons.ct ',
+                        'FROM sample_info INNER JOIN comparisons ON ',
+                        'sample_info.sample_id=comparisons.sample_id ',
+                        'WHERE comparisons.comp_id = ?;'),
+                 params = list(comp_id)) %>%
+    mutate(ct = factor(ct, levels=c(ct1, ct2)))
+  # glm res
+  pathlvl <- readRDS(paste0("data/ctres/WP_GLMres_",
+                            ct1, "_vs_", ct2, ".2025-08-26.rds")) %>%
+    mutate(pathway_rank = rank(coef, ties.method = "random"))
+  # diff cpd sens
+  cpdlvl <- query_db(paste0('SELECT * FROM diff_data INNER JOIN drug_info ON ',
+                            'diff_data.feature_id=drug_info.cpd_id ',
+                            'WHERE diff_data.comp_id = ? ',
+                            'AND diff_data.metric IN ("CSS","AAC","EC50");'),
+                     params = list(comp_id)) %>%
+    arrange(-d)
+  # diff dependency
+  genelvl <- query_db(paste0('SELECT * FROM diff_data INNER JOIN gene_info ON ',
+                             'diff_data.feature_id=gene_info.entrez_id ',
+                             'WHERE diff_data.comp_id = ? ',
+                             'AND diff_data.metric IN ("CRISPR","RNAi");'),
+                      params = list(comp_id)) %>%
+    mutate(d = -d,  r= -r) %>% # invert scores so high = more sens
+    arrange(-d)
+  # diff metab
+  metablvl <- readRDS(paste0("data/ctres/", ct1, "_vs_", ct2, "_dmetab.rds")) %>%
+    mutate(nl10p = -log10(p + 1e-25))
+  # percentile ranks used by the "Differential ranking" plots
+  gene_pct <- genelvl %>%
+    group_by(metric) %>%
+    mutate(prcntl = rank(d)/n()) %>%
+    ungroup() %>%
+    dplyr::select(metric, gene_symbol, prcntl)
+  cpd_pct <- cpdlvl %>%
+    dplyr::filter(!is.na(d)) %>%
+    group_by(metric) %>%
+    mutate(prcntl = rank(d)/n()) %>%
+    ungroup() %>%
+    dplyr::select(metric, cpd_name, prcntl)
+  list(comp_id = comp_id, ct1 = ct1, ct2 = ct2,
+       ct1_label = comprow$ct1_label, ct2_label = comprow$ct2_label,
+       si = si, pathlvl = pathlvl, cpdlvl = cpdlvl, genelvl = genelvl,
+       metablvl = metablvl, gene_pct = gene_pct, cpd_pct = cpd_pct)
+}, cache = cachem::cache_mem(max_size = 512 * 1024^2))
+
+# percentile overview data for the selected genes/compounds
+metric_percentiles <- function(gene_pct, cpd_pct, gene_symbols, compounds, cpd_metric) {
+  genes <- gene_pct %>%
+    dplyr::filter(gene_symbol %in% gene_symbols) %>%
+    dplyr::select(metric, prcntl)
+  cpds <- cpd_pct %>%
+    dplyr::filter(metric == cpd_metric & cpd_name %in% compounds) %>%
+    mutate(metric = "CSS") %>%
+    dplyr::select(metric, prcntl)
+  rbind(genes, cpds) %>%
+    mutate(percentile = prcntl*100,
+           metric = factor(metric,
+                           levels = c("CSS","RNAi","CRISPR"),
+                           labels = c("Cpd sensitivity","RNAi score","CRISPR score")))
+}
+
+# close the shared DB connection when the app stops
+onStop(close_db)
 
 ##################################### UI ######################################
 ui <- fluidPage(
@@ -214,16 +315,16 @@ ui <- fluidPage(
                                 "(higher score = more sensitive, range 0-100)")),
                  # CTD
                  fluidRow(splitLayout(cellWidths = c("20%","18%","27%","27%"),
-                                      uiOutput("ctd_css_dens_ui"),
-                                      uiOutput("ctd_css_group_ui"),
-                                      uiOutput("ctd_css_st_ui"),
-                                      uiOutput("ctd_ec50_st_ui"))),
+                                      plotOutput("ctd_css_dens_plot", height = 225),
+                                      plotOutput("ctd_css_group_plot", height = 225),
+                                      plotOutput("ctd_css_st_plot", height = 225),
+                                      plotOutput("ctd_ec50_st_plot", height = 225))),
                  # GDSC
                  fluidRow(splitLayout(cellWidths = c("20%","19%","26%","26%"),
-                                      uiOutput("gdsc_css_dens_ui"),
-                                      uiOutput("gdsc_css_group_ui"),
-                                      uiOutput("gdsc_css_st_ui"),
-                                      uiOutput("gdsc_ec50_st_ui"))),
+                                      plotOutput("gdsc_css_dens_plot", height = 225),
+                                      plotOutput("gdsc_css_group_plot", height = 225),
+                                      plotOutput("gdsc_css_st_plot", height = 225),
+                                      plotOutput("gdsc_ec50_st_plot", height = 225))),
                  # data download
                  div(DT::dataTableOutput("cpd_metrics_dt"),
                      style = "font-size:90%"),
@@ -287,8 +388,7 @@ ui <- fluidPage(
                  br(),br(),
                  tags$h3("Selected genes:"),
                  tags$h5("Select a row to plot gene dependency accross cell lines below"),
-                 div(DT::dataTableOutput("genedep_summary_dt"),
-                     style = "font-size:90%"),
+                 div(DT::dataTableOutput("genedep_summary_dt"), style = "font-size:90%"),
                  downloadButton("dl_genedep_summary_xls", label = "Download dependency summary",
                                 style = "font-size:12px;height:30px;padding:5px;"),
                  
@@ -316,6 +416,11 @@ ui <- fluidPage(
                                                  brush = "crispr_dens_brush"),
                                       plotOutput("crispr_box_ds_dep", height = 225),
                                       plotOutput("crispr_box_st_dep", height = 225))),
+                 downloadButton("dl_seldep_crispr_distplots", label = "PPT",
+                                style = "font-size:12px;height:30px;padding:5px;"),
+                 div(DT::dataTableOutput("seldep_crispr_metrics_dt"), style = "font-size:90%"),
+                 downloadButton("dl_seldep_crispr_metrics_xls", label = "XLSX",
+                                style = "font-size:12px;height:30px;padding:5px;"),
                  # RNAi plots
                  br(), br(),
                  tags$h3("RNAi metrics:"),
@@ -325,8 +430,12 @@ ui <- fluidPage(
                                       plotOutput("rnai_dens_dep", height = 225,
                                                  brush = "crispr_dens_brush"),
                                       plotOutput("rnai_box_ds_dep", height = 225),
-                                      plotOutput("rnai_box_st_dep", height = 225)))
-                 
+                                      plotOutput("rnai_box_st_dep", height = 225))),
+                 downloadButton("dl_seldep_rnai_distplots", label = "PPT",
+                                style = "font-size:12px;height:30px;padding:5px;"),
+                 div(DT::dataTableOutput("seldep_rnai_metrics_dt"), style = "font-size:90%"),
+                 downloadButton("dl_seldep_rnai_metrics_xls", label = "XLSX",
+                                style = "font-size:12px;height:30px;padding:5px;")
         ),
         tabPanel("Metabolite abundance",
                  
@@ -419,79 +528,48 @@ server <- function(input, output, session) {
                                     height = "95px", width = "85px"), 
                                deleteFile = F)
     
-    # check for parameters in url
-    get_url_parameters <- reactive({
+    # per-session reactive values (must live inside server so sessions don't share state)
+    reactvals <- reactiveValues(ct1 = NULL,
+                                ct2 = NULL,
+                                si = NULL,
+                                selcompid = ctcompdf$comp_id[1],
+                                selcpd_metric = "CSS")
+
+    # check for parameters in url (once, on session start)
+    observeEvent(session$clientData$url_search, {
       query <- parseQueryString(session$clientData$url_search)
-      reactvals$selcompid <- ifelse(is_empty(query$compid), 
-                                    ctcompdf$comp_id[1], query$compid)
-      if (!is_empty(query$compid)) load_comparison()
+      if (!is_empty(query$compid) && query$compid %in% ctcompdf$comp_id) {
+        reactvals$selcompid <- query$compid
+        load_comparison(query$compid)
+      }
       if (!is_empty(query$tab)) updateTabsetPanel(inputId = "maintabs",
                                                   selected = query$tab)
-    })
-    
+    }, once = TRUE)
+
     # cell type comparison choice UI
     output$comparison_choice_ui <- renderUI({
-      get_url_parameters()
-      reactvals$selcompid <- ifelse(is_empty(reactvals$selcompid), 
-                                    ctcompdf$comp_id[1], reactvals$selcompid)
       selcompname <- ctcompdf[which(ctcompdf$comp_id==reactvals$selcompid),]$compname
-      selectInput('comparison_choice', "Selected lineage comparison", 
+      selectInput('comparison_choice', "Selected lineage comparison",
                   ctcompdf$compname, selcompname)
     })
-    
+
     # react to cell type comparison choice/load button
     observeEvent(input$loadcomp, {
       print("loadbuttonclicked")
-      reactvals$selcompid <- ctcompdf[which(ctcompdf$compname==input$comparison_choice),]$comp_id
-      load_comparison()
+      selid <- ctcompdf[which(ctcompdf$compname==input$comparison_choice),]$comp_id
+      if (is_empty(selid)) return()
+      reactvals$selcompid <- selid
+      load_comparison(selid)
     })
-    # eventReactive(input$comparison_choice, {
-    #   
-    #   load_comparison()
-    # })
-    
-    # load lineage comparison data
-    load_comparison <- reactive({
+
+    # load lineage comparison data (called from observers only)
+    load_comparison <- function(selcompid) {
       print("load_comparison")
-      # if (is_empty(input$comparison_choice)) return(NULL)
-      # set comparison info
-      compidx <- which(ctcompdf$comp_id == reactvals$selcompid)
-      reactvals$comp_id <- comp_id <- ctcompdf[compidx,]$comp_id
-      reactvals$ct1 <- ct1 <- ctcompdf[compidx,]$ct1
-      reactvals$ct2 <- ct2 <- ctcompdf[compidx,]$ct2
-      reactvals$ct1_label <- ct1_label <- ctcompdf[compidx,]$ct1_label
-      reactvals$ct2_label <- ct1_label <- ctcompdf[compidx,]$ct2_label
-      # fetch sample info
-      query <- paste0('SELECT sample_info.*, comparisons.ct ',
-                      'FROM sample_info INNER JOIN comparisons ON ',
-                      'sample_info.sample_id=comparisons.sample_id ',
-                      'WHERE comparisons.comp_id = "', comp_id, '";')
-      reactvals$si <- query_db(query) %>%
-        mutate(ct = factor(ct, levels=c(ct1, ct2)))
-      # chemgen res
-      reactvals$pathlvl <- readRDS(paste0("data/ctres/WP_GLMres_",
-                                          ct1, "_vs_", ct2, ".2025-08-26.rds")) %>%
-        mutate(pathway_rank = rank(coef, ties.method = "random"))
-      # fetch diff cpd sens
-      query <- paste0('SELECT * FROM diff_data INNER JOIN drug_info ON ',
-                      'diff_data.feature_id=drug_info.cpd_id ',
-                      'WHERE diff_data.comp_id = "', comp_id, '"',
-                      'AND diff_data.metric IN ("CSS","AAC","EC50")', ';')
-      reactvals$cpdlvl <- query_db(query) %>% arrange(-d)
-      # fetch diff dependency
-      query <- paste0('SELECT * FROM diff_data INNER JOIN gene_info ON ',
-                      'diff_data.feature_id=gene_info.entrez_id ',
-                      'WHERE diff_data.comp_id = "', comp_id, '"',
-                      'AND diff_data.metric IN ("CRISPR","RNAi")', ';')
-      reactvals$genelvl <- query_db(query) %>% 
-        mutate(d = -d,  r= -r) %>% # invert scores so high = more sens
-        arrange(-d)
-      # fetch diff metab
-      reactvals$metablvl <- readRDS(paste0("data/ctres/",
-                                    ct1, "_vs_", ct2, "_dmetab.rds")) %>%
-        mutate(nl10p = -log10(p + 1e-25))
-      return(NULL)
-    })
+      if (!selcompid %in% ctcompdf$comp_id) return(invisible(NULL))
+      compdat <- fetch_comparison_data(selcompid)
+      for (nm in names(compdat)) reactvals[[nm]] <- compdat[[nm]]
+      invisible(NULL)
+    }
 
     ################################# Pathways #################################
     # plot
@@ -517,8 +595,9 @@ server <- function(input, output, session) {
         theme(legend.title = element_blank(),
               legend.background = element_blank(),
               panel.grid = element_blank())
-    })
-    # brushed
+    }) %>%
+      bindCache(reactvals$comp_id)
+    # pathways rankplot brushed
     get_sel_path <- reactive({
       print("get_sel_path")
       selpath <- reactvals$pathlvl
@@ -529,14 +608,14 @@ server <- function(input, output, session) {
       selpath %>%
         nearPoints(input$pathlvl_dotplot_click)
     })
-    # hovered
+    # pathways rankplot hovered
     output$pathlvl_dotplot_hover_text <- renderText({
       if (is_empty(reactvals$pathlvl) | is_empty(input$pathlvl_dotplot_hover)) return(NULL)
       pathsub <- reactvals$pathlvl %>%
         nearPoints(input$pathlvl_dotplot_hover)
       paste0("Pathways near cursor: ", paste0(unique(pathsub$pathway_name), collapse=";"))
     })
-    # summary table
+    # pathways summary table
     output$pathlvl_summary_dt <- DT::renderDataTable({
       print("pathlvl_summary_dt")
       selpath <- get_sel_path()
@@ -557,8 +636,8 @@ server <- function(input, output, session) {
     })
     output$dl_pathlvl_summary_xls <- downloadHandler(
       filename = function() {
-        paste0("Chemgen_pathways_summary_table_", reactvals$ct1, "_vs_",
-               reactvals$ct2, ".xlsx")
+        paste0("Delineate_pathways_summary_table_", reactvals$ct1_label,
+               "_vs_", reactvals$ct2_label, ".xlsx")
       },
       content = function(file) {
         dat <- get_sel_path()
@@ -570,48 +649,84 @@ server <- function(input, output, session) {
     # select corresponding path/gene/cpds for selected row
     get_sel_components <- reactive({
       print("get_sel_components")
-      if(is_empty(input$pathlvl_summary_dt_rows_selected)) return(NULL)
+      empty <- list(pathname = NULL, genes = character(0),
+                    cpds = character(0), metab = character(0))
+      if(is_empty(input$pathlvl_summary_dt_rows_selected) |
+         is_empty(reactvals$pathlvl)) return(empty)
       selrow <- reactvals$pathlvl %>%
         dplyr::slice(input$pathlvl_summary_dt_rows_selected)
       pisub <- pathinfo %>% filter(pathway_id %in% selrow$pathway_id)
-      selgenes <- unique(pisub[which(!is.na(pisub$gene_symbol)),]$gene_symbol)
-      selcpds <- unique(pisub[which(!is.na(pisub$chembl_id)),]$chembl_id)
-      selmetab <- unique(pisub[which(!is.na(pisub$ccle_name)),]$ccle_name)
-      reactvals$selgenes <- c("",selgenes)
-      reactvals$selcpds <- c("",selcpds)
-      reactvals$selmetab <- c("",selmetab)
-      return(NULL)
+      list(pathname = selrow$pathway_name,
+           genes = unique(pisub[which(!is.na(pisub$gene_symbol)),]$gene_symbol),
+           cpds = unique(pisub[which(!is.na(pisub$chembl_id)),]$chembl_id),
+           metab = unique(pisub[which(!is.na(pisub$ccle_name)),]$ccle_name))
     })
     
-    ### plots
+    ### pathway components protein/cpd/metab volcano plots
+    gen_volcano <- function(plotdat = NULL) {
+      if (is_empty(plotdat$selected) | sum(plotdat$selected) == 0) {
+        plotdat %>%
+          mutate(color = ifelse(p < 2, "ns", ifelse(d > 0, "sensitive", "resistant"))) %>%
+          mutate(color = factor(color, levels= c("ns","sensitive","resistant"))) %>%
+          filter(!is.na(color)) %>%
+          ggplot(aes(x=d, y=p)) +
+          geom_vline(xintercept = 0, lty=2, alpha=0.4) +
+          geom_point(aes(color=color), size = 2) +
+          scale_color_manual(values=c("grey80","#994444","#528199cc")) +
+          scale_x_continuous(name = paste0("\u0394 ", unique(plotdat$metric), 
+                                           " ", reactvals$ct1_label,
+                                           "/", reactvals$ct2_label)) +
+          scale_y_continuous(name = "Significance (-log10 p-value)") +
+          theme_bw(base_size = 17) +
+          theme(legend.title = element_blank(),
+                legend.background = element_blank(),
+                panel.grid = element_blank())
+      } else {
+        plotdat <- plotdat %>%
+          mutate(color = ifelse(!selected, "unselected",
+                                ifelse(d > 0, "sensitive", "resistant"))) %>%
+          mutate(color = factor(color, levels= c("unselected","sensitive","resistant"))) %>%
+          filter(!is.na(color))
+        plotdat %>%
+          ggplot(aes(x=d, y=p, label=feature_label)) +
+          geom_vline(xintercept = 0, lty=2, alpha=0.4) +
+          geom_point(data=filter(plotdat, color=="unselected"),
+                     aes(color=color), size = 2, color="grey80") +
+          geom_point(data=filter(plotdat, color=="sensitive"),
+                     aes(color=color), size = 5, color="#994444") +
+          geom_point(data=filter(plotdat, color=="resistant"),
+                     aes(color=color), size = 5, color="#447799") +
+          ggrepel::geom_text_repel(data=filter(plotdat, color!="unselected"),
+                                   size=6, min.segment.length = 0, box.padding = ) +
+          scale_color_manual(values=c("grey80","#994444","#447799")) +
+          scale_x_continuous(name = paste0("\u0394 ", unique(plotdat$metric), 
+                                           " ", reactvals$ct1_label,
+                                           "/", reactvals$ct2_label)) +
+          scale_y_continuous(name = "Significance (-log10 p-value)") +
+          theme_bw(base_size = 17) +
+          theme(legend.title = element_blank(),
+                legend.background = element_blank(),
+                panel.grid = element_blank())
+      }
+    }
+    # pathtab protein dep volcano
     output$pathcomp_gene_volc <- renderPlot({
       print("pathcomp_gene_volc")
-      get_sel_components()
       if(is_empty(reactvals$genelvl)) return(NULL)
       plotdat <- reactvals$genelvl %>%
         filter(metric == "CRISPR") %>%
-        mutate(selected = gene_symbol %in% reactvals$selgenes)
-      ggplot(data=plotdat, aes(x=d, y=p, label=gene_symbol)) +
-        geom_vline(xintercept = 0, lty=2, alpha=0.4) +
-        geom_point(data=dplyr::filter(plotdat, selected==F), color="#88888811", size=1.5) +
-        geom_point(data=dplyr::filter(plotdat, selected==T), color="#994444", size=4) +
-        ggrepel::geom_text_repel(data=dplyr::filter(plotdat, selected),
-                                 size=6, min.segment.length = 0) +
-        scale_x_continuous(name = paste0("\u0394 Protein dependency ",
-                                         reactvals$ct1, "/", reactvals$ct2)) +
-        scale_y_continuous(name = "Significance (-log10 p-value)") +
-        theme_bw(base_size = 17) +
-        theme(legend.title = element_blank(),
-              legend.background = element_blank(),
-              panel.grid = element_blank(),
-              legend.position = "none")
-    })
+        mutate(selected = gene_symbol %in% get_sel_components()$genes,
+               feature_label = gene_symbol)
+      gen_volcano(plotdat)
+    }) %>%
+      bindCache(reactvals$comp_id, get_sel_components()$genes)
+    # pathtab cpd sens volcano
     output$pathcomp_cpd_volc <- renderPlot({
       print("pathcomp_cpd_volc")
       if(is_empty(reactvals$cpdlvl)) return(NULL)
       plotdat <- reactvals$cpdlvl %>%
         dplyr::filter(metric == reactvals$selcpd_metric) %>%
-        mutate(selected = chembl_id %in% reactvals$selcpds)
+        mutate(selected = chembl_id %in% get_sel_components()$cpds)
       ggplot(data=plotdat, aes(x=r, y=p, label=cpd_name)) +
         geom_vline(xintercept = 0, lty=2, alpha=0.4) +
         geom_point(data=dplyr::filter(plotdat, selected==F), color="#88888833", size=1.8) +
@@ -625,12 +740,14 @@ server <- function(input, output, session) {
         theme(legend.title = element_blank(),
               legend.background = element_blank(),
               panel.grid = element_blank())
-    })
+    }) %>%
+      bindCache(reactvals$comp_id, reactvals$selcpd_metric, get_sel_components()$cpds)
+    # pathtab metab lvl volcano
     output$pathcomp_metab_volc <- renderPlot({
       print("pathcomp_metab_volc")
       if(is_empty(reactvals$metablvl)) return(NULL)
       plotdat <- reactvals$metablvl %>%
-        mutate(selected = feature %in% reactvals$selmetab)
+        mutate(selected = feature %in% get_sel_components()$metab)
       ggplot(data=plotdat, aes(x=d, y=nl10p, label=feature)) +
         geom_vline(xintercept = 0, lty=2, alpha=0.4) +
         geom_point(data=dplyr::filter(plotdat, selected==F), color="#88888844", size=1.8) +
@@ -644,7 +761,21 @@ server <- function(input, output, session) {
         theme(legend.title = element_blank(),
               legend.background = element_blank(),
               panel.grid = element_blank())
-    })
+    }) %>%
+      bindCache(reactvals$comp_id, get_sel_components()$metab)
+    # download pathway components volcano plots
+    # # download CRISPR volc as png
+    # output$dl_pathlvl_volc_png <- downloadHandler(
+    #   filename = function() {
+    #     paste0("Pathway_components_", reactvals$ct1_label, 
+    #            "_", reactvals$selpathname, ".png")
+    #   },
+    #   content = function(file) {
+    #     p <- gen_crispr_volc()
+    #     ggsave(plot = p, filename = file,
+    #            height = 4, width = 6)
+    #   }
+    # )
     
     ################################# Compounds ################################
     
@@ -652,54 +783,13 @@ server <- function(input, output, session) {
     output$cpd_volcano <- renderPlot({
       print("cpd_volcano")
       if (is_empty(reactvals$cpdlvl)) return(NULL)
-      selcpdrow <- get_sel_cpdrow_info()
-      if (is_empty(reactvals$selcpd_compounds)) {
-        plotdat <- reactvals$cpdlvl %>%
-          dplyr::filter(metric == reactvals$selcpd_metric) %>%
-          mutate(color = ifelse(p < 2, "ns", ifelse(d > 0, "sensitive", "resistant"))) %>%
-          mutate(color = factor(color, levels= c("ns","sensitive","resistant"))) %>%
-          filter(!is.na(color))
-        plotdat %>%
-          ggplot(aes(x=r, y=p)) +
-          geom_vline(xintercept = 0, lty=2, alpha=0.4) +
-          geom_point(aes(color=color), size = 2) +
-          scale_color_manual(values=c("grey80","#994444","#528199cc")) +
-          scale_x_continuous(name = paste0("\u0394 CSS ", reactvals$ct1,
-                                           "/", reactvals$ct2)) +
-          scale_y_continuous(name = "Significance (-log10 p-value)") +
-          theme_bw(base_size = 17) +
-          theme(legend.title = element_blank(),
-                legend.background = element_blank(),
-                panel.grid = element_blank())
-      } else {
-        plotdat <- reactvals$cpdlvl %>%
-          dplyr::filter(metric == reactvals$selcpd_metric) %>%
-          mutate(color = ifelse(cpd_name %in% reactvals$selcpd_compounds, 
-                                ifelse(d > 0, "sensitive", "resistant"), "unselected")) %>%
-          mutate(color = factor(color, levels= c("unselected","sensitive","resistant"))) %>%
-          filter(!is.na(color))
-        plotdat %>%
-          ggplot(aes(x=r, y=p, label=cpd_name)) +
-          geom_vline(xintercept = 0, lty=2, alpha=0.4) +
-          geom_point(data=filter(plotdat, color=="unselected"),
-                     aes(color=color), size = 2, color="grey80") +
-          geom_point(data=filter(plotdat, color=="sensitive"),
-                     aes(color=color), size = 5, color="#994444") +
-          geom_point(data=filter(plotdat, color=="resistant"),
-                     aes(color=color), size = 5, color="#447799") +
-          ggrepel::geom_text_repel(data=filter(plotdat, color!="unselected"),
-                                   size=6, min.segment.length = 0) +
-          scale_color_manual(values=c("grey80","#994444","#447799")) +
-          scale_x_continuous(name = paste0("\u0394 CSS ", reactvals$ct1,
-                                           "/", reactvals$ct2)) +
-          scale_y_continuous(name = "Significance (-log10 p-value)",
-                             limits = c(0,12)) +
-          theme_bw(base_size = 17) +
-          theme(legend.title = element_blank(),
-                legend.background = element_blank(),
-                panel.grid = element_blank())
-      }
-    })
+      plotdat <- reactvals$cpdlvl %>%
+        dplyr::filter(metric == reactvals$selcpd_metric) %>%
+        mutate(selected = cpd_name %in% get_sel_cpdrow_info()$compounds,
+               feature_label = cpd_name)
+      gen_volcano(plotdat)
+    }) %>%
+      bindCache(reactvals$comp_id, reactvals$selcpd_metric, get_sel_cpdrow_info()$compounds)
 
     # brushed cpd
     get_sel_cpd <- reactive({
@@ -713,9 +803,9 @@ server <- function(input, output, session) {
     })
     # hovered cpd
     output$cpd_volcano_hover_text <- renderText({
-      if (is_empty(input$cpd_volcano_hover)) return(NULL)
+      if (is_empty(input$cpd_volcano_hover) | is_empty(reactvals$cpdlvl)) return(NULL)
       cpdsub <- reactvals$cpdlvl %>%
-        dplyr::filter(metric == reactvals$selcpd_metric)
+        dplyr::filter(metric == reactvals$selcpd_metric) %>%
         nearPoints(input$cpd_volcano_hover)
       paste0("Compounds near cursor: ", paste0(unique(cpdsub$cpd_name), collapse=";"))
     })
@@ -769,53 +859,31 @@ server <- function(input, output, session) {
          is.null(cpdsummary)) return(NULL)
       cpdsummary <- cpdsummary %>%
         dplyr::slice(input$cpd_summary_dt_rows_selected)
-      print(head(cpdsummary))
       if (is_empty(cpdsummary)) return(NULL)
-      compounds <- unique(cpdsummary$cpd_name)
       target_gene_symb <- c(unlist(unique(strsplit(cpdsummary$target_genes, split=", "))))
-      target_gene_eid <- unique(gi[which(gi$gene_symbol %in% target_gene_symb),]$entrez_id)
-      reactvals$selcpd_compounds <- compounds
-      reactvals$selcpd_gene_symbols <- target_gene_symb
-      reactvals$selcpd_gene_ids <- target_gene_eid
-      return(cpdsummary)
+      list(rows = cpdsummary,
+           compounds = unique(cpdsummary$cpd_name),
+           gene_symbols = target_gene_symb,
+           gene_ids = unique(gi[which(gi$gene_symbol %in% target_gene_symb),]$entrez_id))
     })
-    
+
     ### score summary for selected compound  ####
     # text just highlighting the selected compound/gene
     output$sel_cpd_text <- renderUI({
         print("sel_cpd_text")
-        plotdat <- get_sel_cpdrow_info()
+        plotdat <- get_sel_cpdrow_info()$rows
         if(is_empty(plotdat)) return(NULL)
-        if(is_empty(input$cpd_summary_dt_rows_selected)) return(NULL)
         HTML(paste0("<h4>Selected compound: <b>", plotdat$cpd_name,
                     "</b>, Targets: <b>", plotdat$target_genes, "</b></h4>"))
     })
     # metrics overview
     output$selcpd_metrics_overview <- renderPlot({
         print("selcpd_metrics_overview")
-        if(is_empty(reactvals$selcpd_compounds)) return(NULL)
-      print(reactvals$selcpd_gene_symbols)  
-      crispr <- reactvals$genelvl %>% 
-          filter(metric == "CRISPR") %>%
-          mutate(prcntl = rank(d)/n()) %>% 
-          filter(gene_symbol %in% reactvals$selcpd_gene_symbols) %>%
-          dplyr::select(metric, prcntl)
-        rnai <- reactvals$genelvl %>% 
-          filter(metric == "RNAi") %>%
-          mutate(prcntl = rank(d)/n()) %>% 
-          filter(gene_symbol %in% reactvals$selcpd_gene_symbols) %>%
-          dplyr::select(metric, prcntl)
-        cpds <- reactvals$cpdlvl %>%
-          dplyr::filter(metric==reactvals$selcpd_metric) %>%
-          dplyr::filter(!is.na(d)) %>%
-          mutate(prcntl = rank(d)/n()) %>%
-          filter(cpd_name %in% reactvals$selcpd_compounds) %>%
-          mutate(metric = "CSS") %>% dplyr::select(metric, prcntl)
-        plotdat <- rbind(crispr, rnai, cpds) %>%
-          mutate(percentile = prcntl*100,
-                 metric = factor(metric,
-                                 levels = c("CSS","RNAi","CRISPR"),
-                                 labels = c("Cpd sensitivity","RNAi score","CRISPR score")))
+        selcpd <- get_sel_cpdrow_info()
+        if(is_empty(selcpd$compounds) | is_empty(reactvals$gene_pct)) return(NULL)
+        plotdat <- metric_percentiles(reactvals$gene_pct, reactvals$cpd_pct,
+                                      selcpd$gene_symbols, selcpd$compounds,
+                                      reactvals$selcpd_metric)
         ggplot(plotdat, aes(x=metric, y=percentile)) +
           geom_point(size=5, color="#994444", shape=21) +
           coord_flip(clip="off") +
@@ -840,15 +908,13 @@ server <- function(input, output, session) {
       print("get_sel_cpd_metrics")
       si <- reactvals$si
       ct1 <- reactvals$ct1; ct2 <- reactvals$ct2
-      if (is_empty(reactvals$selcpd_compounds)) return(NULL)
+      compounds <- get_sel_cpdrow_info()$compounds
+      if (is_empty(compounds) | is_empty(si)) return(NULL)
       # query db for selected compounds
       query <- paste0('SELECT * FROM drug_metrics ',
-                      'WHERE cpd_name IN ("',
-                      paste0(reactvals$selcpd_compounds, collapse = '", "'),
-                      '") AND sample_id IN ("',
-                      paste0(si$sample_id, collapse = '", "'),
-                      '");')
-      drug_metrics <- query_db(query)
+                      'WHERE cpd_name IN (', sql_in(compounds), ') ',
+                      'AND ', comp_samples_sql, ';')
+      drug_metrics <- query_db(query, params = c(compounds, reactvals$comp_id))
       drug_metrics <- merge(drug_metrics, si, by="sample_id")
       if (is_empty(drug_metrics) | nrow(drug_metrics) < 1) return(NULL)
       # format sample levels
@@ -868,114 +934,75 @@ server <- function(input, output, session) {
                dg = factor(dg, levels=c(dglvls))) %>%
         dplyr::filter(!is.na(ct) & !is.na(dg) & !dg=="Other")
       if (is_empty(drug_metrics) | nrow(drug_metrics) < 1) return(NULL)
-      reactvals$selcpd_cpd_metrics <- drug_metrics
       return(drug_metrics)
     })
 
-    # CSS density plot
-    output$ctd_css_dens_ui <- renderUI({
-      print("ctd_css_dens_ui")
+    # drug metrics for one dataset group (stops the plot quietly if there is no data)
+    cpd_metrics_for <- function(datasets) {
       plotdat <- get_sel_cpd_metrics()
-      if (is_empty(plotdat)) return(NULL)
-      plotdat <- plotdat %>%
-        filter(dataset == "CTD")
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_densplot(plotdat, "CSS",
-                        "ct", xlab = paste0(reactvals$selcpd_metric, " score")) +
+      req(!is_empty(plotdat))
+      plotdat <- plotdat %>% filter(dataset %in% datasets)
+      req(nrow(plotdat) > 0)
+      plotdat
+    }
+
+    # CSS density plot
+    output$ctd_css_dens_plot <- renderPlot({
+      print("ctd_css_dens_plot")
+      gen_densplot(cpd_metrics_for("CTD"), "CSS",
+                   "ct", xlab = paste0(reactvals$selcpd_metric, " score")) +
         ggtitle("CTD")
-      output$ctd_css_dens_plot <- renderPlot(p)
-      plotOutput("ctd_css_dens_plot", height = 225)
     })
-    output$gdsc_css_dens_ui <- renderUI({
-      print("gdsc_css_dens_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset %in% c("GDSC1","GDSC2"))
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_densplot(plotdat, reactvals$selcpd_metric,
-                        "ct", xlab = paste0(reactvals$selcpd_metric, " score")) +
+    output$gdsc_css_dens_plot <- renderPlot({
+      print("gdsc_css_dens_plot")
+      gen_densplot(cpd_metrics_for(c("GDSC1","GDSC2")), reactvals$selcpd_metric,
+                   "ct", xlab = paste0(reactvals$selcpd_metric, " score")) +
         ggtitle("GDSC")
-      output$gdsc_css_dens_plot <- renderPlot(p)
-      plotOutput("gdsc_css_dens_plot", height = 225)
     })
 
     # drug sensitivity boxplots - disease groups
-    output$ctd_css_group_ui <- renderUI({
-      print("ctd_css_group_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset == "CTD")
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "dg", reactvals$selcpd_metric,
-                       ylab = paste0(reactvals$selcpd_metric, " score"))
-      output$ctd_css_group_plot <- renderPlot(p)
-      plotOutput("ctd_css_group_plot", height = 225)
+    output$ctd_css_group_plot <- renderPlot({
+      print("ctd_css_group_plot")
+      gen_boxplot(cpd_metrics_for("CTD"), "dg", reactvals$selcpd_metric,
+                  ylab = paste0(reactvals$selcpd_metric, " score"))
     })
-    output$gdsc_css_group_ui <- renderUI({
-      print("gdsc_css_group_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset %in% c("GDSC1","GDSC2"))
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "dg", reactvals$selcpd_metric,
-                       ylab = paste0(reactvals$selcpd_metric, " score"))
-      output$gdsc_css_group_plot <- renderPlot(p)
-      plotOutput("gdsc_css_group_plot", height = 225)
+    output$gdsc_css_group_plot <- renderPlot({
+      print("gdsc_css_group_plot")
+      gen_boxplot(cpd_metrics_for(c("GDSC1","GDSC2")), "dg", reactvals$selcpd_metric,
+                  ylab = paste0(reactvals$selcpd_metric, " score"))
     })
 
     # drug sensitivity boxplots - subtypes
-    output$ctd_css_st_ui <- renderUI({
-      print("ctd_css_st_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset == "CTD")
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "st", reactvals$selcpd_metric,
-                       ylab = paste0(reactvals$selcpd_metric, " score")) +
+    output$ctd_css_st_plot <- renderPlot({
+      print("ctd_css_st_plot")
+      gen_boxplot(cpd_metrics_for("CTD"), "st", reactvals$selcpd_metric,
+                  ylab = paste0(reactvals$selcpd_metric, " score")) +
         ggtitle(paste0(reactvals$ct1, " subtypes:"))
-      output$ctd_css_st_plot <- renderPlot(p)
-      plotOutput("ctd_css_st_plot", height = 225)
     })
-    output$gdsc_css_st_ui <- renderUI({
-      print("gdsc_css_st_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset %in% c("GDSC1","GDSC2"))
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "st", reactvals$selcpd_metric,
-                       ylab = paste0(reactvals$selcpd_metric, " score")) +
+    output$gdsc_css_st_plot <- renderPlot({
+      print("gdsc_css_st_plot")
+      gen_boxplot(cpd_metrics_for(c("GDSC1","GDSC2")), "st", reactvals$selcpd_metric,
+                  ylab = paste0(reactvals$selcpd_metric, " score")) +
         ggtitle(paste0(reactvals$ct1, " subtypes:"))
-      output$gdsc_css_st_plot <- renderPlot(p)
-      plotOutput("gdsc_css_st_plot", height = 225)
     })
 
     # EC50 boxplots - subtypes
-    output$ctd_ec50_st_ui <- renderUI({
-      print("ctd_ec50_st_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset == "CTD")
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "st", "logEC50", ylab = "EC50 (log \U03BCM)") +
+    output$ctd_ec50_st_plot <- renderPlot({
+      print("ctd_ec50_st_plot")
+      gen_boxplot(cpd_metrics_for("CTD"), "st", "logEC50", ylab = "EC50 (log \U03BCM)") +
         ggtitle("")
-      output$ctd_ec50_st_plot <- renderPlot(p)
-      plotOutput("ctd_ec50_st_plot", height = 225)
     })
-    output$gdsc_ec50_st_ui <- renderUI({
-      print("gdsc_ec50_st_ui")
-      if (is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-      plotdat <- reactvals$selcpd_cpd_metrics %>%
-        filter(dataset %in% c("GDSC1","GDSC2"))
-      if (nrow(plotdat) < 1) return(NULL)
-      p <- gen_boxplot(plotdat, "st", "logEC50", ylab = "EC50 (log \U03BCM)")
-      output$gdsc_ec50_st_plot <- renderPlot(p)
-      plotOutput("gdsc_ec50_st_plot", height = 225)
+    output$gdsc_ec50_st_plot <- renderPlot({
+      print("gdsc_ec50_st_plot")
+      gen_boxplot(cpd_metrics_for(c("GDSC1","GDSC2")), "st", "logEC50",
+                  ylab = "EC50 (log \U03BCM)")
     })
 
     # data table for selected cpd
     output$cpd_metrics_dt <- DT::renderDataTable({
-        if(is_empty(reactvals$selcpd_cpd_metrics)) return(NULL)
-        metrics <- reactvals$selcpd_cpd_metrics %>%
+        metrics <- get_sel_cpd_metrics()
+        if(is_empty(metrics)) return(NULL)
+        metrics <- metrics %>%
           dplyr::select(cpd_name, dataset, sample_name, rrid, logEC50, CSS, AAC_obs,
                  maxr_rel, ds_type, ds_subtype) %>%
           dplyr::rename("Compound name" = cpd_name,
@@ -994,11 +1021,12 @@ server <- function(input, output, session) {
     # DT download buttons
     output$dl_cpd_metrics_xls <- downloadHandler(
         filename = function() {
-            paste0("Compound_metrics_", reactvals$sel_cpd_names,
-                   "_", reactvals$ct1,  ".xlsx")
+            paste0("Compound_metrics_",
+                   paste0(get_sel_cpdrow_info()$compounds, collapse = "_"),
+                   "_", reactvals$ct1_label,  ".xlsx")
         },
         content = function(file) {
-            metrics <- reactvals$selcpd_cpd_metrics
+            metrics <- get_sel_cpd_metrics()
             if (is_empty(metrics) | is_empty(reactvals$ct1)) return(NULL)
             writexl::write_xlsx(metrics, path=file)
         })
@@ -1010,31 +1038,17 @@ server <- function(input, output, session) {
       print("get_dep_metrics_cpd")
       si <- reactvals$si
       ct1 <- reactvals$ct1; ct2 <- reactvals$ct2
-      entrezids <- reactvals$selcpd_gene_ids
-      if (is_empty(entrezids)) return(NULL)
+      entrezids <- get_sel_cpdrow_info()$gene_ids
+      if (is_empty(entrezids) | is_empty(si)) return(NULL)
       # query db for selected compounds
       query <- paste0('SELECT * FROM dep_data ',
-                      'WHERE entrez_id IN ("',
-                      paste0(entrezids, collapse = '", "'),
-                      '") AND sample_id IN ("',
-                      paste0(si$sample_id, collapse = '", "'),
-                      '");')
-      depdata <- query_db(query)
+                      'WHERE entrez_id IN (', sql_in(entrezids), ') ',
+                      'AND ', comp_samples_sql, ';')
+      depdata <- query_db(query, params = c(as.character(entrezids), reactvals$comp_id))
       # format sample levels
-      depdata <- merge(depdata, si, by="sample_id")
-      depdata$st <- ifelse(depdata$ct==ct1, depdata$ds_subtype, ct2)
-      stlvls <- as.character(unique(depdata$st))
-      stlvls <- c(stlvls[!grepl(ct2, stlvls)], ct2)
-      depdata$dg <- ifelse(depdata$ct==ct1, ct1, depdata$ds_group)
-      dglvls <- unique(depdata$dg)
-      dglvls <- c(dglvls[!grepl(ct1, dglvls)], ct1)
-      depdata <- depdata %>%
-        mutate(ct = factor(ct, levels=c(ct1, ct2)),
-               st = factor(st, levels=c(stlvls)),
-               dg = factor(dg, levels=c(dglvls))) %>%
-        dplyr::filter(!is.na(ct) & !is.na(dg) & !dg=="Other")
+      depdata <- merge(depdata, si, by="sample_id") %>%
+        format_sample_levels(ct1, ct2)
       if (is_empty(depdata) | nrow(depdata) < 1) return(NULL)
-      reactvals$selcpd_depmetrics <- depdata
       return(depdata)
     })
 
@@ -1076,8 +1090,8 @@ server <- function(input, output, session) {
     # CRISPR boxplot by disease
     output$cpd_crispr_box_ds <- renderPlot({
       print("crispr_box_ds")
-      validate(need(!is_empty(reactvals$selcpd_depmetrics),""))
-      plotdat <- reactvals$selcpd_depmetrics %>%
+      validate(need(!is_empty(get_dep_metrics_cpd()),""))
+      plotdat <- get_dep_metrics_cpd() %>%
         dplyr::filter(assay_type == "CRISPR")
       validate(need(!is_empty(plotdat),""))
       gen_boxplot(plotdat, "dg", "score", ylab = "CRISPR effect score")
@@ -1085,8 +1099,8 @@ server <- function(input, output, session) {
     # CRISPR boxplot by subtype
     output$cpd_crispr_box_st <- renderPlot({
       print("crispr_box_ds")
-      validate(need(!is_empty(reactvals$selcpd_depmetrics),""))
-      plotdat <- reactvals$selcpd_depmetrics %>%
+      validate(need(!is_empty(get_dep_metrics_cpd()),""))
+      plotdat <- get_dep_metrics_cpd() %>%
         dplyr::filter(assay_type == "CRISPR")
       validate(need(!is_empty(plotdat),""))
       gen_boxplot(plotdat, "st", "score", ylab = "CRISPR effect score")
@@ -1096,9 +1110,9 @@ server <- function(input, output, session) {
     # RNAi density plot by disease
     output$cpd_rnai_dens <- renderPlot({
       print("crispr_dens")
-      validate(need(!is_empty(reactvals$selcpd_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_cpd()),
                     "      No RNAi data associated with selected compound"))
-      plotdat <- reactvals$selcpd_depmetrics %>%
+      plotdat <- get_dep_metrics_cpd() %>%
         dplyr::filter(assay_type == "RNAi")
       validate(need(nrow(plotdat) > 1,
                     "      No RNAi data associated with selected compound"))
@@ -1107,8 +1121,8 @@ server <- function(input, output, session) {
     # RNAi boxplot by disease
     output$cpd_rnai_box_ds <- renderPlot({
       print("rnai_box_ds")
-      validate(need(!is_empty(reactvals$selcpd_depmetrics),""))
-      plotdat <- reactvals$selcpd_depmetrics %>%
+      validate(need(!is_empty(get_dep_metrics_cpd()),""))
+      plotdat <- get_dep_metrics_cpd() %>%
         dplyr::filter(assay_type == "RNAi")
       validate(need(!is_empty(plotdat),""))
       gen_boxplot(plotdat, "dg", "score", ylab = "RNAi effect score")
@@ -1116,8 +1130,8 @@ server <- function(input, output, session) {
     # RNAi boxplot by subtype
     output$cpd_rnai_box_st <- renderPlot({
       print("rnai_box_st")
-      validate(need(!is_empty(reactvals$selcpd_depmetrics),""))
-      plotdat <- reactvals$selcpd_depmetrics %>%
+      validate(need(!is_empty(get_dep_metrics_cpd()),""))
+      plotdat <- get_dep_metrics_cpd() %>%
         dplyr::filter(assay_type == "RNAi")
       validate(need(!is_empty(plotdat),""))
       gen_boxplot(plotdat, "st", "score", ylab = "RNAi effect score")
@@ -1144,8 +1158,8 @@ server <- function(input, output, session) {
     output$dl_cpd_dep_metrics_xls <- downloadHandler(
       filename = function() {
         paste0("CRISPR_metrics_",
-               paste0(reactvals$sel_cpd_target_symbols, collapse="_"),
-               "_", reactvals$ct1,  ".xlsx")
+               paste0(get_sel_cpdrow_info()$gene_symbols, collapse="_"),
+               "_", reactvals$ct1_label,  ".xlsx")
       },
       content = function(file) {
         metrics <- get_dep_metrics_cpd()
@@ -1179,7 +1193,8 @@ server <- function(input, output, session) {
     output$crispr_scatter <- renderPlot({
       print("crispr_scatter")
       gen_crispr_volc()
-    })
+    }) %>%
+      bindCache(reactvals$comp_id)
     # scatter plot of differential RNAi scores
     output$rnai_scatter <- renderPlot({
       print("rnai_scatter")
@@ -1201,7 +1216,8 @@ server <- function(input, output, session) {
         theme_bw(base_size = 17) +
         theme(legend.background = element_blank(),
               panel.grid = element_blank())
-    })
+    }) %>%
+      bindCache(reactvals$comp_id)
 
     # download CRISPR volc as png
     output$dl_crispr_volc_png <- downloadHandler(
@@ -1215,52 +1231,39 @@ server <- function(input, output, session) {
       }
     )
     
-    # handle brushing
-    brushed_crispr <- reactive({
-      print("brushed_crispr")
-      if (is_empty(input$crispr_scatter_brush)) return(NULL)
-      reactvals$rnai_scatter_brush <- F
-      reactvals$crispr_scatter_brush <- T
-    })
-    brushed_rnai <- reactive({
-      print("brushed_rnai")
-      if (is_empty(input$rnai_scatter_brush)) return(NULL)
-      reactvals$rnai_scatter_brush <- T
-      reactvals$crispr_scatter_brush <- F
-    })
+    # handle brushing: remember which scatter plot was brushed last
+    last_gene_brush <- reactiveVal("none")
+    observeEvent(input$crispr_scatter_brush, last_gene_brush("crispr"))
+    observeEvent(input$rnai_scatter_brush, last_gene_brush("rnai"))
 
     # get all selected genes
     get_sel_genedep <- reactive({
       print("get_sel_genedep")
       genesub <- reactvals$genelvl
       if(is_empty(genesub)) return(NULL)
-      crispr_scatter_brush <- brushed_crispr()
-      rnai_scatter_brush <- brushed_rnai()
-      if (!is_empty(reactvals$crispr_scatter_brush)) {
-        if (reactvals$rnai_scatter_brush == T) {
-          genesub <- genesub %>%
-            brushedPoints(input$rnai_scatter_brush)
-        } else if (reactvals$crispr_scatter_brush == T) {
-          genesub <- genesub %>%
-            brushedPoints(input$crispr_scatter_brush)
-        }
-      } else {
-        genesub <- genesub #%>%
-          #toptail(n=250)
+      brush <- switch(last_gene_brush(),
+                      crispr = input$crispr_scatter_brush,
+                      rnai = input$rnai_scatter_brush,
+                      NULL)
+      if (!is.null(brush)) {
+        genesub <- genesub %>%
+          brushedPoints(brush)
       }
       return(genesub)
     })
 
     # output text for hovered point - crispr
-    output$crispr_hover_text <- renderText({
-        if (is_empty(input$crispr_scatter_hover)) return(NULL)
-        subdat <- get_sel_genedep() %>%
+    output$crispr_scatter_hover_text <- renderText({
+        if (is_empty(input$crispr_scatter_hover) | is_empty(reactvals$genelvl)) return(NULL)
+        subdat <- reactvals$genelvl %>%
+            filter(metric == "CRISPR") %>%
             nearPoints(input$crispr_scatter_hover)
         paste0("Genes near cursor: ", paste0(unique(subdat$gene_symbol), collapse=";"))
     })
-    output$rnai_hover_text <- renderText({
-      if (is_empty(input$rnai_scatter_hover)) return(NULL)
-      subdat <- get_sel_genedep() %>%
+    output$rnai_scatter_hover_text <- renderText({
+      if (is_empty(input$rnai_scatter_hover) | is_empty(reactvals$genelvl)) return(NULL)
+      subdat <- reactvals$genelvl %>%
+        filter(metric == "RNAi") %>%
         nearPoints(input$rnai_scatter_hover)
       paste0("Genes near cursor: ", paste0(unique(subdat$gene_symbol), collapse=";"))
     })
@@ -1312,47 +1315,29 @@ server <- function(input, output, session) {
       depsummary <- depsummary %>%
         dplyr::slice(input$genedep_summary_dt_rows_selected)
       if (is_empty(depsummary)) return(NULL)
-      entrez_id <- unique(depsummary$entrez_id)
       gene_symbol <- unique(depsummary$gene_symbol)
-      compounds <- unique(dilong[which(dilong$target_gene %in% gene_symbol),]$cpd_name)
-      reactvals$dep_compounds <- compounds
-      reactvals$dep_gene_symbol <- gene_symbol
-      reactvals$dep_gene_id <- entrez_id
-      return(depsummary)
+      list(rows = depsummary,
+           gene_id = unique(depsummary$entrez_id),
+           gene_symbol = gene_symbol,
+           compounds = unique(dilong[which(dilong$target_gene %in% gene_symbol),]$cpd_name))
     })
     # text just highlighting the selected gene
     output$sel_gene_text <- renderUI({
       print("sel_gene_text")
-      depselrow <- get_sel_deprow()
-      if(is_empty(depselrow)) return(NULL)
-      HTML(paste0("<h4>Selected protein: <b>", reactvals$dep_gene_symbol,
-                  "</b>, Compounds targetting: <b>", 
-                  paste0(reactvals$dep_compounds, collapse=", "), "</b></h4>"))
+      seldep <- get_sel_deprow()
+      if(is_empty(seldep)) return(NULL)
+      HTML(paste0("<h4>Selected protein: <b>", seldep$gene_symbol,
+                  "</b>, Compounds targetting: <b>",
+                  paste0(seldep$compounds, collapse=", "), "</b></h4>"))
     })
     # metrics overview
     output$seldep_metrics_overview <- renderPlot({
       print("seldep_metrics_overview")
-      seldeprow <- get_sel_deprow()
-      if(is_empty(seldeprow)) return(NULL)
-      crispr <- reactvals$genelvl %>% filter(metric == "CRISPR") %>%
-        mutate(prcntl = rank(d)/n()) %>% 
-        filter(gene_symbol %in% reactvals$dep_gene_symbol) %>%
-        dplyr::select(metric, prcntl)
-      rnai <- reactvals$genelvl %>% filter(metric == "RNAi") %>%
-        mutate(prcntl = rank(d)/n()) %>% 
-        filter(gene_symbol %in% reactvals$dep_gene_symbol) %>%
-        dplyr::select(metric, prcntl)
-      cpds <- reactvals$cpdlvl %>%
-        dplyr::filter(metric==reactvals$selcpd_metric) %>%
-        dplyr::filter(!is.na(d)) %>%
-        mutate(prcntl = rank(d)/n()) %>%
-        filter(cpd_name %in% reactvals$dep_compounds) %>%
-        mutate(metric = "CSS") %>% dplyr::select(metric, prcntl)
-      plotdat <- rbind(crispr, rnai, cpds) %>%
-        mutate(percentile = prcntl*100,
-               metric = factor(metric,
-                               levels = c("CSS","RNAi","CRISPR"),
-                               labels = c("Cpd sensitivity","RNAi score","CRISPR score")))
+      seldep <- get_sel_deprow()
+      if(is_empty(seldep) | is_empty(reactvals$gene_pct)) return(NULL)
+      plotdat <- metric_percentiles(reactvals$gene_pct, reactvals$cpd_pct,
+                                    seldep$gene_symbol, seldep$compounds,
+                                    reactvals$selcpd_metric)
       ggplot(plotdat, aes(x=metric, y=percentile)) +
         geom_point(size=5, color="#994444", shape=21) +
         coord_flip(clip="off") +
@@ -1369,83 +1354,103 @@ server <- function(input, output, session) {
               plot.margin = margin(0.5,0.5,0.5,0.5, "cm"))
     })
     
-    ######### dependency metrics for selected gene #############
-
-    # get dependency metrics for selected compound targets
+    ######### dependency metrics for selected protein #############
+    # get dependency metrics for selected protein
     get_dep_metrics_gene <- reactive({
       print("get_dep_metrics_gene")
       si <- reactvals$si
       ct1 <- reactvals$ct1; ct2 <- reactvals$ct2
-      deprow <- get_sel_deprow()
-      entrezid <- reactvals$dep_gene_id
-      if (is_empty(entrezid)) return(NULL)
-      # query db for selected compounds
+      entrezid <- get_sel_deprow()$gene_id
+      if (is_empty(entrezid) | is_empty(si)) return(NULL)
       query <- paste0('SELECT * FROM dep_data ',
-                      'WHERE entrez_id IN ("',
-                      paste0(entrezid, collapse = '", "'),
-                      '") AND sample_id IN ("',
-                      paste0(si$sample_id, collapse = '", "'),
-                      '");')
-      depdata <- query_db(query)
+                      'WHERE entrez_id IN (', sql_in(entrezid), ') ',
+                      'AND ', comp_samples_sql, ';')
+      depdata <- query_db(query, params = c(as.character(entrezid), reactvals$comp_id))
       # format sample levels
-      depdata <- merge(depdata, si, by="sample_id")
-      depdata$st <- ifelse(depdata$ct==ct1, depdata$ds_subtype, ct2)
-      stlvls <- as.character(unique(depdata$st))
-      stlvls <- c(stlvls[!grepl(ct2, stlvls)], ct2)
-      depdata$dg <- ifelse(depdata$ct==ct1, ct1, depdata$ds_group)
-      dglvls <- unique(depdata$dg)
-      dglvls <- c(dglvls[!grepl(ct1, dglvls)], ct1)
-      depdata <- depdata  %>%
-        mutate(ct = factor(ct, levels=c(ct1, ct2)),
-               st = factor(st, levels=c(stlvls)),
-               dg = factor(dg, levels=c(dglvls))) %>%
-        dplyr::filter(!is.na(ct) & !is.na(dg) & !dg=="Other")
+      depdata <- merge(depdata, si, by="sample_id") %>%
+        format_sample_levels(ct1, ct2)
       if (is_empty(depdata) | nrow(depdata) < 1) return(NULL)
-      reactvals$seldeprow_depmetrics <- depdata
-      return(NULL)
+      return(depdata)
     })
 
     ### CRISPR
-    # CRISPR density plot by disease
+    # seldep CRISPR density plot by disease
     output$crispr_dens_dep <- renderPlot({
       print("crispr_dens_dep")
-      get_dep_metrics_gene()
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No CRISPR data associated with selected compound"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "CRISPR")
       validate(need(nrow(plotdat) > 1,
                     "      No CRISPR data associated with selected compound"))
       gen_densplot(plotdat, "score", "ct", xlab = "CRISPR effect score")
     })
-    # CRISPR boxplot by disease
+    # seldep CRISPR boxplot by disease
     output$crispr_box_ds_dep <- renderPlot({
       print("crispr_box_ds_dep")
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No CRISPR data associated with selected compound"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "CRISPR")
       validate(need(nrow(plotdat) > 1,
                     "      No CRISPR data associated with selected compound"))
       gen_boxplot(plotdat, "dg", "score", ylab = "CRISPR effect score")
     })
-    # CRISPR boxplot by subtype
+    # seldep CRISPR boxplot by subtype
     output$crispr_box_st_dep <- renderPlot({
       print("crispr_box_st_dep")
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No CRISPR data associated with selected protein"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "CRISPR")
       gen_boxplot(plotdat, "st", "score", ylab = "CRISPR effect score")
     })
+    # download seldep CRISPR plots
+    output$dl_seldep_crispr_distplots <- downloadHandler(
+      filename = function() {
+        paste0(paste0(get_sel_deprow()$gene_id, collapse="_"), "_CRISPR_distplots.pptx")
+      },
+      content = function(file) {
+        pd <- get_dep_metrics_gene() %>%
+          dplyr::filter(assay_type == "CRISPR")
+        p1 <- gen_densplot(pd, "score", "ct", xlab = "CRISPR effect score")
+        p2 <- gen_boxplot(pd, "dg", "score", ylab = "CRISPR effect score")
+        p3 <- gen_boxplot(pd, "st", "score", ylab = "CRISPR effect score")
+        p <- cowplot::plot_grid(p1,p2,p3, nrow=1, rel_heights = c(0.5,1,1),
+                                rel_widths = c(0.5,0.5,1))
+        gen_pptx(p, file, height = 4, width = 12)
+      }
+    )
+    # data table of selected dep row CRISPR data
+    output$seldep_crispr_metrics_dt <- DT::renderDataTable({
+      validate(need(!is_empty(get_dep_metrics_gene()), ""))
+      dat <- get_dep_metrics_gene() %>%
+        dplyr::filter(assay_type == "CRISPR")
+      DT::datatable(
+        data = dat,
+        rownames = F,
+        selection = "none",
+        options = list(pageLength = 10))
+    })
+    output$dl_seldep_crispr_metrics_xls <- downloadHandler(
+      filename = function() {
+        paste0(paste0(get_sel_deprow()$gene_id, collapse="_"), "_CRISPR_metrics.xlsx")
+      },
+      content = function(file) {
+        metrics <- get_dep_metrics_gene() %>%
+          dplyr::filter(assay_type == "CRISPR")
+        if (is_empty(metrics)) return(NULL)
+        writexl::write_xlsx(metrics, path=file)
+      }
+    )
 
     ### RNAi
     # RNAi density plot by disease
     output$rnai_dens_dep <- renderPlot({
       print("rnai_dens_dep")
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No CRISPR data associated with selected protein"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "RNAi")
       validate(need(nrow(plotdat) > 1,
                     "      No RNAi data associated with selected protein"))
@@ -1454,9 +1459,9 @@ server <- function(input, output, session) {
     # RNAi boxplot by disease
     output$rnai_box_ds_dep <- renderPlot({
       print("rnai_box_ds_dep")
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No RNAi data associated with selected protein"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "RNAi")
       validate(need(nrow(plotdat) > 1,
                     "      No RNAi data associated with selected protein"))
@@ -1465,57 +1470,48 @@ server <- function(input, output, session) {
     # RNAi boxplot by subtype
     output$rnai_box_st_dep <- renderPlot({
       print("rnai_box_st_dep")
-      validate(need(!is_empty(reactvals$seldeprow_depmetrics),
+      validate(need(!is_empty(get_dep_metrics_gene()),
                     "      No RNAi data associated with selected protein"))
-      plotdat <- reactvals$seldeprow_depmetrics %>%
+      plotdat <- get_dep_metrics_gene() %>%
         dplyr::filter(assay_type == "RNAi")
       gen_boxplot(plotdat, "st", "score", ylab = "RNAi effect score")
     })
-    # 
-    # # data table of dependency data
-    # output$cpd_dep_metrics_dt <- DT::renderDataTable({
-    #   dat <- get_dep_metrics_cpd() %>%
-    #     dplyr::select_at(c(1:5,8,10:17))
-    #   if (is_empty(dat) | is_empty(reactvals$ct1)) return(NULL)
-    #   # if (!is_empty(input$crispr_dens_brush)) {
-    #   #     brushinfo <- input$crispr_dens_brush
-    #   #     dat <- dat %>% dplyr::filter(score > brushinfo$xmin &
-    #   #                                  score < brushinfo$xmax)
-    #   # }
-    #   DT::datatable(
-    #     data = dat,
-    #     rownames = F,
-    #     selection = "none",
-    #     options = list(lengthMenu = c(5, 10, 25), pageLength = 5))
-    # })
-    # output$dl_cpd_dep_metrics_xls <- downloadHandler(
-    #   filename = function() {
-    #     paste0("CRISPR_metrics_", 
-    #            paste0(reactvals$sel_cpd_target_symbols, collapse="_"),
-    #            "_", reactvals$ct1,  ".xlsx")
-    #   },
-    #   content = function(file) {
-    #     metrics <- get_dep_metrics_cpd()
-    #     if (is_empty(metrics)) return(NULL)
-    #     print(head(metrics))
-    #     writexl::write_xlsx(metrics, path=file)
-    #   }
-    # )
-    
-    # download feature levels plot as ppt
-    output$dl_main_plot_ppt <- downloadHandler(
+    # download seldep rnai plots
+    output$dl_seldep_rnai_distplots <- downloadHandler(
       filename = function() {
-        paste0("CCLE_", get_assay_type(), "_",
-               format_feature(), "_", 
-               input$plot_type, ".pptx")
+        paste0(paste0(get_sel_deprow()$gene_id, collapse="_"), "_RNAi_distplots.pptx")
       },
       content = function(file) {
-        file_pptx <- tempfile(fileext = ".pptx")
-        plotdat <- get_plotdat()
-        gen_pptx(plotdat$p, file_pptx,
-                 height = (plotdat$h/3)*0.039,
-                 width = (plotdat$w/3)*0.039)
-        file.rename(from = file_pptx, to = file)
+        pd <- get_dep_metrics_gene() %>%
+          dplyr::filter(assay_type == "RNAi")
+        p1 <- gen_densplot(pd, "score", "ct", xlab = "RNAi effect score")
+        p2 <- gen_boxplot(pd, "dg", "score", ylab = "RNAi effect score")
+        p3 <- gen_boxplot(pd, "st", "score", ylab = "RNAi effect score")
+        p <- cowplot::plot_grid(p1,p2,p3, nrow=1, rel_widths = c(0.3,0.3,0.4))
+        gen_pptx(p, file, height = 4, width = 12)
+      }
+    )
+    # data table of selected dep protein RNAi data
+    output$seldep_rnai_metrics_dt <- DT::renderDataTable({
+      validate(need(!is_empty(get_dep_metrics_gene()), ""))
+      dat <- get_dep_metrics_gene() %>%
+        dplyr::filter(assay_type == "RNAi")
+      DT::datatable(
+        data = dat,
+        rownames = F,
+        selection = "none",
+        options = list(pageLength = 10))
+    })
+    output$dl_seldep_rnai_metrics_xls <- downloadHandler(
+      filename = function() {
+        paste0(paste0(get_sel_deprow()$gene_id, collapse="_"), "_RNAi_metrics.xlsx")
+      },
+      content = function(file) {
+        metrics <- get_dep_metrics_gene() %>%
+          dplyr::filter(assay_type == "RNAi")
+        if (is_empty(metrics)) return(NULL)
+        print(head(metrics))
+        writexl::write_xlsx(metrics, path=file)
       }
     )
     
@@ -1542,26 +1538,27 @@ server <- function(input, output, session) {
         theme(legend.title = element_blank(),
               legend.background = element_blank(),
               panel.grid = element_blank())
-    })
+    }) %>%
+      bindCache(reactvals$comp_id)
     
     # get summary dat for selected - metab
     get_sel_metablvl <- reactive({
       print("get_sel_metablvl")
       metabsub <- reactvals$metablvl
       if(is_empty(metabsub)) return(NULL)
-      if (!is_empty(reactvals$metab_volcano_brush)) {
+      if (!is.null(input$metab_volcano_brush)) {
         metabsub <- metabsub %>%
           brushedPoints(input$metab_volcano_brush)
-      } 
+      }
       return(metabsub)
     })
-    
+
     # output text for hovered point - metab
-    output$metab_hover_text <- renderText({
-      if (is_empty(input$metab_volcano_hover)) return(NULL)
-      metabsub <- get_sel_metablvl() %>%
+    output$metab_volcano_hover_text <- renderText({
+      if (is_empty(input$metab_volcano_hover) | is_empty(reactvals$metablvl)) return(NULL)
+      metabsub <- reactvals$metablvl %>%
         nearPoints(input$metab_volcano_hover)
-      paste0("Metab near cursor: ", paste0(unique(metabsub$metabolite), collapse=";"))
+      paste0("Metabolites near cursor: ", paste0(unique(metabsub$feature), collapse=";"))
     })
     
     # summary table - metab
@@ -1612,7 +1609,6 @@ server <- function(input, output, session) {
       selmetablvl <- selmetablvl %>%
         dplyr::slice(input$metab_summary_dt_rows_selected)
       if (is_empty(selmetablvl)) return(NULL)
-      reactvals$metab_feature <- unique(selmetablvl$feature)
       return(selmetablvl)
     })
     
@@ -1621,30 +1617,16 @@ server <- function(input, output, session) {
       print("get_metrics_selmetab")
       si <- reactvals$si
       ct1 <- reactvals$ct1; ct2 <- reactvals$ct2
-      metabrow <- get_selrow_metab()
-      feature <- reactvals$metab_feature
-      if (is_empty(feature)) return(NULL)
+      feature <- unique(get_selrow_metab()$feature)
+      if (is_empty(feature) | is_empty(si)) return(NULL)
       # query db for selected compounds
       query <- paste0('SELECT * FROM metab_data ',
-                      'WHERE feature IN ("',
-                      paste0(feature, collapse = '", "'),
-                      '") AND sample_id IN ("',
-                      paste0(si$sample_id, collapse = '", "'),
-                      '");')
-      metabdat <- query_db(query)
+                      'WHERE feature IN (', sql_in(feature), ') ',
+                      'AND ', comp_samples_sql, ';')
+      metabdat <- query_db(query, params = c(feature, reactvals$comp_id))
       # format sample levels
-      metabdat <- merge(metabdat, si, by="sample_id")
-      metabdat$st <- ifelse(metabdat$ct==ct1, metabdat$ds_subtype, ct2)
-      stlvls <- as.character(unique(metabdat$st))
-      stlvls <- c(stlvls[!grepl(ct2, stlvls)], ct2)
-      metabdat$dg <- ifelse(metabdat$ct==ct1, ct1, metabdat$ds_group)
-      dglvls <- unique(metabdat$dg)
-      dglvls <- c(dglvls[!grepl(ct1, dglvls)], ct1)
-      metabdat <- metabdat %>%
-        mutate(ct = factor(ct, levels=c(ct1, ct2)),
-               st = factor(st, levels=c(stlvls)),
-               dg = factor(dg, levels=c(dglvls))) %>%
-        dplyr::filter(!is.na(ct) & !is.na(dg) & !dg=="Other")
+      metabdat <- merge(metabdat, si, by="sample_id") %>%
+        format_sample_levels(ct1, ct2)
       if (is_empty(metabdat) | nrow(metabdat) < 1) return(NULL)
       return(metabdat)
     })
